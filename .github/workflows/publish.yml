@@ -1,25 +1,42 @@
 name: Publish a release
 
 # A release starts as a draft. The release build creates the draft release,
-# uploads its files, pushes the container images and the Helm chart to
-# ghcr.io, and then starts this workflow with the tag.
+# uploads its files, pushes the container image to ghcr.io, and then starts
+# this workflow with the tag, the SHA-256 of SHA256SUMS, the number of files
+# and the digest of the image. This workflow trusts
+# only those values, not the draft's SHA256SUMS or the tag in ghcr.io.
 #
 # This workflow:
 #   1. downloads the files of the draft release,
-#   2. checks them against SHA256SUMS,
-#   3. attests each file and each image and chart digest (SLSA build
-#      provenance, and the SBOM for the files), signed with Sigstore,
-#   4. publishes the release.
+#   2. checks SHA256SUMS against its digest, and every file against SHA256SUMS,
+#   3. checks that the image tag in ghcr.io has the given digest,
+#   4. attests each file and the image digest (SLSA build provenance, and the
+#      SBOM for the files), signed with Sigstore,
+#   5. checks the files and the tag again, and publishes the release.
+# It stops when a digest is missing or different.
 #
 # GitHub does not start workflows when a draft release is created, so the
 # release build starts this one with workflow_dispatch. You can also start it
-# by hand: Actions > Publish a release > Run workflow, with the tag.
+# by hand with the same values, which the summary of the release build shows:
+# Actions > Publish a release > Run workflow.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: 'The tag of the draft release, such as v1.2.3'
+        required: true
+        type: string
+      sums_sha256:
+        description: 'The SHA-256 of SHA256SUMS'
+        required: true
+        type: string
+      files:
+        description: 'The number of release files, without SHA256SUMS and the attestation bundles'
+        required: true
+        type: string
+      physion:
+        description: 'The digest of the physion image (sha256:...)'
         required: true
         type: string
 
@@ -42,11 +59,14 @@ jobs:
       contents: write # read the draft, upload the attestation bundles, publish
       id-token: write # the Sigstore signing certificate
       attestations: write # store the attestations
-      packages: write # attach the image and chart attestations in ghcr.io
+      packages: write # attach the image attestation in ghcr.io
     env:
       TAG: ${{ inputs.tag }}
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
+      SUMS: ${{ inputs.sums_sha256 }}
+      FILES: ${{ inputs.files }}
+      PHYSION: ${{ inputs.physion }}
     steps:
       - name: Check the tag and the draft release
         id: draft
@@ -67,76 +87,79 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download the release files
+      - name: Check the digests, and write the checks that run twice
         if: steps.draft.outputs.skip == 'false'
-        run: |
-          set -eu
-          gh release download "$TAG" --repo "$REPO" --dir dist
-          ls -l dist
-
-      - name: Check every file against SHA256SUMS
-        if: steps.draft.outputs.skip == 'false'
-        id: sums
         shell: bash
         env:
           V: ${{ steps.draft.outputs.version }}
         run: |
           set -euo pipefail
-          cd dist
+          [[ "$SUMS" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::sums_sha256 '$SUMS' is not a SHA-256"; exit 1; }
+          [[ "$FILES" =~ ^[1-9][0-9]*$ ]] || { echo "::error::files '$FILES' is not a number"; exit 1; }
+          [[ "$PHYSION" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad or missing digest '$PHYSION'"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/checks"
+          # check-files DIR: the files of the draft, in DIR, are exactly the ones
+          # of the release build. Writes the checked lines to present.sha256.
+          cat > "$RUNNER_TEMP/checks/check-files" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          present="$PWD/present.sha256"
+          cd "$1"
           test -f SHA256SUMS || { echo "::error::the release has no SHA256SUMS"; exit 1; }
+          printf '%s  SHA256SUMS\n' "$SUMS" | sha256sum --check --strict \
+            || { echo "::error::SHA256SUMS is not the one of the release build"; exit 1; }
           for f in "physion-$V-linux-x86_64.tar.gz" "physion-$V-linux-aarch64.tar.gz" "physion-$V-darwin-arm64.tar.gz" "physion-$V.spdx.json"; do
             test -f "$f" || { echo "::error::the release has no $f"; exit 1; }
           done
           # every file but SHA256SUMS is listed, and matches its line
-          : > ../present.sha256
+          : > "$present"
           for f in *; do
             [ "$f" = SHA256SUMS ] && continue
             line="$(awk -v f="$f" '$2 == f || $2 == "*" f' SHA256SUMS)"
             [ -n "$line" ] || { echo "::error::$f is not in SHA256SUMS"; exit 1; }
-            printf '%s\n' "$line" >> ../present.sha256
+            printf '%s\n' "$line" >> "$present"
           done
-          sha256sum --check --strict ../present.sha256
-          echo "files=$(wc -l < ../present.sha256)" >> "$GITHUB_OUTPUT"
+          n="$(wc -l < "$present" | tr -d ' ')"
+          [ "$n" = "$FILES" ] || { echo "::error::the release has $n files, not $FILES"; exit 1; }
+          sha256sum --check --strict "$present"
+          EOF
+          # check-image: the tag in ghcr.io has the digest of the release build
+          cat > "$RUNNER_TEMP/checks/check-image" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          name="${REGISTRY#ghcr.io/}/physion"
+          token="$(curl -fsS --retry 3 -u "x:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull" | jq -r .token)"
+          found="$(curl -fsS --retry 3 -o /dev/null -D - \
+            -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/$name/manifests/$V" \
+            | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')" \
+            || { echo "::error::could not read $REGISTRY/physion:$V"; exit 1; }
+          [ "$found" = "$PHYSION" ] || { echo "::error::$REGISTRY/physion:$V is '$found', not $PHYSION"; exit 1; }
+          echo "$REGISTRY/physion:$V is $PHYSION"
+          EOF
+          chmod +x "$RUNNER_TEMP/checks/check-files" "$RUNNER_TEMP/checks/check-image"
 
-      - name: Find the image and chart digests in ghcr.io
+      # A run that stopped after it attached the attestation bundles leaves them
+      # in the draft: they are not build files, and this run replaces them.
+      - name: Download and check the release files
         if: steps.draft.outputs.skip == 'false'
-        id: images
         shell: bash
         env:
           V: ${{ steps.draft.outputs.version }}
         run: |
           set -euo pipefail
-          # digest NAME: the manifest digest of $REGISTRY/NAME:$V, or nothing
-          digest() {
-            local name="${REGISTRY#ghcr.io/}/$1" token
-            token="$(curl -fsS -u "x:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull" | jq -r .token)" || return 0
-            curl -fsS -o /dev/null -D - \
-              -H "Authorization: Bearer $token" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
-              "https://ghcr.io/v2/$name/manifests/$V" 2>/dev/null \
-              | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }' || true
-          }
-          physion="$(digest physion)"
-          gpumon="$(digest gpumon)"
-          idrac="$(digest idrac)"
-          chart="$(digest charts/gpumon)"
-          idracchart="$(digest charts/idrac)"
-          [ -n "$physion" ] || { echo "::error::$REGISTRY/physion:$V is not in ghcr.io"; exit 1; }
-          [ -n "$gpumon" ] || echo "::notice::no $REGISTRY/gpumon:$V: no GPU Monitor image to attest"
-          [ -n "$idrac" ] || echo "::notice::no $REGISTRY/idrac:$V: no Physion iDRAC image to attest"
-          [ -n "$chart" ] || echo "::notice::no $REGISTRY/charts/gpumon:$V: no chart to attest"
-          [ -n "$idracchart" ] || echo "::notice::no $REGISTRY/charts/idrac:$V: no Physion iDRAC chart to attest"
-          for d in "$physion" "$gpumon" "$idrac" "$chart" "$idracchart"; do
-            [ -z "$d" ] || [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest '$d'"; exit 1; }
-          done
-          {
-            echo "physion=$physion"
-            echo "gpumon=$gpumon"
-            echo "idrac=$idrac"
-            echo "chart=$chart"
-            echo "idracchart=$idracchart"
-          } >> "$GITHUB_OUTPUT"
-          echo "physion $physion; gpumon ${gpumon:-none}; idrac ${idrac:-none}; chart ${chart:-none}; idracchart ${idracchart:-none}"
+          gh release download "$TAG" --repo "$REPO" --dir dist
+          rm -f "dist/physion-$V.provenance.sigstore.jsonl" "dist/physion-$V.sbom.sigstore.jsonl"
+          ls -l dist
+          "$RUNNER_TEMP/checks/check-files" dist
+
+      - name: Check the image digest in ghcr.io
+        if: steps.draft.outputs.skip == 'false'
+        shell: bash
+        env:
+          V: ${{ steps.draft.outputs.version }}
+        run: '"$RUNNER_TEMP/checks/check-image"'
 
       # The attestations. Each one is an in-toto statement signed with a
       # short-lived Sigstore certificate for this workflow, and is written to
@@ -157,7 +180,7 @@ jobs:
       # push-to-registry writes the attestation into ghcr.io next to the image:
       # it needs a login (packages: write, and the package must give this
       # repository Write in "Manage Actions access").
-      - name: Log in to ghcr.io (the image and chart attestations)
+      - name: Log in to ghcr.io (the image attestation)
         if: steps.draft.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -168,39 +191,7 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/physion
-          subject-digest: ${{ steps.images.outputs.physion }}
-          push-to-registry: true
-          create-storage-record: false
-      - name: Build provenance attestation (the GPU Monitor image)
-        if: steps.draft.outputs.skip == 'false' && steps.images.outputs.gpumon != ''
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/gpumon
-          subject-digest: ${{ steps.images.outputs.gpumon }}
-          push-to-registry: true
-          create-storage-record: false
-      - name: Build provenance attestation (the Physion iDRAC image)
-        if: steps.draft.outputs.skip == 'false' && steps.images.outputs.idrac != ''
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/idrac
-          subject-digest: ${{ steps.images.outputs.idrac }}
-          push-to-registry: true
-          create-storage-record: false
-      - name: Build provenance attestation (the Helm chart)
-        if: steps.draft.outputs.skip == 'false' && steps.images.outputs.chart != ''
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/charts/gpumon
-          subject-digest: ${{ steps.images.outputs.chart }}
-          push-to-registry: true
-          create-storage-record: false
-      - name: Build provenance attestation (the Physion iDRAC Helm chart)
-        if: steps.draft.outputs.skip == 'false' && steps.images.outputs.idracchart != ''
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/charts/idrac
-          subject-digest: ${{ steps.images.outputs.idracchart }}
+          subject-digest: ${{ inputs.physion }}
           push-to-registry: true
           create-storage-record: false
 
@@ -208,9 +199,13 @@ jobs:
         if: steps.draft.outputs.skip == 'false'
         env:
           V: ${{ steps.draft.outputs.version }}
-        run: gh attestation verify "dist/physion-$V-linux-x86_64.tar.gz" --repo "$REPO"
+        run: |
+          gh attestation verify "dist/physion-$V-linux-x86_64.tar.gz" --repo "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/publish.yml" --source-ref refs/heads/main
 
-      - name: Attach the attestation bundles and publish the release
+      # The files are downloaded and the tag read again after the upload, just
+      # before the release becomes public.
+      - name: Attach the attestation bundles, check again and publish the release
         if: steps.draft.outputs.skip == 'false'
         shell: bash
         env:
@@ -223,6 +218,14 @@ jobs:
           cp "$SBOM_BUNDLE" "physion-$V.sbom.sigstore.jsonl"
           gh release upload "$TAG" --repo "$REPO" --clobber \
             "physion-$V.provenance.sigstore.jsonl" "physion-$V.sbom.sigstore.jsonl"
+          rm -rf final
+          gh release download "$TAG" --repo "$REPO" --dir final
+          for f in "physion-$V.provenance.sigstore.jsonl" "physion-$V.sbom.sigstore.jsonl"; do
+            cmp "$f" "final/$f" || { echo "::error::$f in the release is not the one of this run"; exit 1; }
+            rm "final/$f"
+          done
+          "$RUNNER_TEMP/checks/check-files" final
+          "$RUNNER_TEMP/checks/check-image"
           if [[ "$V" == *-* ]]; then
             gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
           else
