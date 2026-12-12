@@ -94,3 +94,10 @@ TweetNaCl Ed25519 verification (physion/physion_ed25519.c)
   (20140427). Licence: public domain. The advisory licence check verifies
   licence files with its Ed25519 verification path; the statement is in
   physion/vendor/tweetnacl/LICENSE in the source tree.
+
+Inter, IBM Plex Sans Condensed and IBM Plex Mono fonts (physion/apps/rackreport/web/vendor/fonts/ in the source tree)
+  Authors: The Inter Project Authors (https://github.com/rsms/inter); IBM Corp.
+  (https://github.com/IBM/plex). Licence: SIL Open Font License 1.1; the texts
+  are in the same directory (OFL-Inter.txt, OFL-IBM-Plex-Sans-Condensed.txt,
+  OFL-IBM-Plex-Mono.txt). The rack test report's pages use their Latin
+  subsets, unchanged.
