@@ -41,6 +41,12 @@ AWS signing test suite (share/physion/feeds/cloud/vendor/aws-signing-test-suite/
   share/physion/feeds/cloud/vendor/LICENSE and its notice in
   share/physion/feeds/cloud/vendor/NOTICE.aws-c-auth. The case files are
   unchanged copies; only the cloud feed's tests read them.
+LLD, the LLVM linker (libexec/physion/custom/linux-<arch>/bin/ld.lld)
+  In the custom-link kit tarball (physion-custom-kit-X-linux-<arch>) only.
+  Author: the LLVM Project. Source: https://github.com/llvm/llvm-project
+  Licence: Apache-2.0 WITH LLVM-exception. The licence text is in
+  libexec/physion/custom/linux-<arch>/LICENSE-lld.txt. The binary is built
+  unmodified from the LLVM release source by physion/release/lld.sh.
 Level Zero API declarations (share/physion/feeds/intel/vendor/include/)
   Author: Intel Corporation. Source: https://github.com/oneapi-src/level-zero
   Licence: MIT. The licence text is in
