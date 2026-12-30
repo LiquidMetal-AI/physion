@@ -47,6 +47,14 @@ LLD, the LLVM linker (libexec/physion/custom/linux-<arch>/bin/ld.lld)
   Licence: Apache-2.0 WITH LLVM-exception. The licence text is in
   libexec/physion/custom/linux-<arch>/LICENSE-lld.txt. The binary is built
   unmodified from the LLVM release source by physion/release/lld.sh.
+Apache Arrow and Parquet libraries (in the container image only, /usr/lib/<arch>-linux-gnu/)
+  Author: The Apache Software Foundation and the Apache Arrow contributors.
+  Source: https://github.com/apache/arrow. Licence: Apache-2.0. The image
+  installs the unmodified packages libparquet-glib, libparquet, libarrow,
+  libarrow-glib, libarrow-acero and libarrow-compute of the project's own apt
+  repository. The licence texts, with those of the code they include, are in
+  /usr/share/doc/PACKAGE/copyright in the image, as for each Debian package
+  that the image holds.
 Level Zero API declarations (share/physion/feeds/intel/vendor/include/)
   Author: Intel Corporation. Source: https://github.com/oneapi-src/level-zero
   Licence: MIT. The licence text is in
